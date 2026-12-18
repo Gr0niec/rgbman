@@ -569,7 +569,7 @@ function drawPreviews() {
   });
 }
 if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-  setInterval(() => { previewTick++; if (!document.hidden) drawPreviews(); }, 1000 / PREVIEW_FPS);
+  setInterval(() => { previewTick++; if (panelShown && !document.hidden) drawPreviews(); }, 1000 / PREVIEW_FPS);
 }
 
 function buildStatic(effects, groups) {
@@ -1045,13 +1045,28 @@ async function start() {
     render(state);
   } catch (err) { showOffline(err); setTimeout(start, 2000); return; }
 
-  async function poll() {
-    try { render(await call("state")); }
-    catch (err) { showOffline(err); }
-    setTimeout(poll, 120);
-  }
   poll();
 }
+
+// Live feed. Hidden or minimized (the engine says so: WebView2 is not told) it only asks
+// slowly and leaves the DOM alone: unpainted, every redraw piles up CSS transitions that
+// never finish, gigabytes of them in a few hours in the tray.
+let pollTimer = null, polling = false, wakeAgain = false, panelShown = true;
+async function poll() {
+  clearTimeout(pollTimer);
+  if (polling) { wakeAgain = true; return; }  // the call in flight reschedules
+  polling = true;
+  try {
+    const state = document.hidden ? null : await call("poll");
+    panelShown = !!state;
+    if (state) render(state);
+  } catch (err) { showOffline(err); }
+  polling = false;
+  pollTimer = setTimeout(poll, wakeAgain ? 0 : panelShown ? 120 : 1000);
+  wakeAgain = false;
+}
+window.wakePanel = poll;  // called by the app when the window comes back
+document.addEventListener("visibilitychange", () => { if (!document.hidden && settings) poll(); });
 if (window.pywebview?.api) start();
 else window.addEventListener("pywebviewready", start, { once: true });
 </script>

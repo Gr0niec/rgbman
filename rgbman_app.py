@@ -55,6 +55,7 @@ DEFAULT_DEVICE_FX = {"effect": None, "color": None, "layout": "zones", "lead_ms"
 LEAD_MAX_MS = 300
 FPS_MIN, FPS_MAX = 5, 60
 MODE_CHECK_S = 3  # how often to verify OpenRGB still has our controllers in Direct mode
+FLUSH_S = 0.5  # after OpenRGB confirms the last frames: time for its device threads to write them
 EFFECT_GROUP = {e: g for g, _, effects in rgbman.EFFECT_GROUPS for e in effects}
 EFFECT_HINTS = {
     "audio": "Reaguje na dźwięk z domyślnego wyjścia audio Windows.",
@@ -297,7 +298,26 @@ class Engine:
                     rgbman.log(f"off: {d.name}")
                 except Exception as e:
                     rgbman.log(f"off failed: {d.name}: {e}")
+            self._flush(devices)
         self._close(devices)
+
+    @staticmethod
+    def _flush(devices):
+        """Return only once OpenRGB has the black frames on the hardware. It answers nothing to
+        UPDATELEDS and writes to each device from its own thread, so at a Windows shutdown,
+        which closes OpenRGB right after us, frames still queued in it were lost and the lights
+        kept their last color. A request/response round trip proves OpenRGB has read everything
+        sent before it; its device threads then get a moment to write."""
+        clients = {id(d.client): d.client for d in devices if getattr(d, "client", None)}
+        t = time.monotonic()
+        for c in clients.values():
+            try:
+                c.update()
+            except Exception as e:
+                rgbman.log(f"off: OpenRGB did not confirm: {e}")
+        if clients:
+            time.sleep(FLUSH_S)
+            rgbman.log(f"off: confirmed by OpenRGB in {(time.monotonic() - t) * 1000:.0f} ms")
 
     # ---- profiles (same profiles.json as the CLI)
     def profiles(self):
@@ -509,11 +529,19 @@ def _log_errors(cls):
 class Api:
     """Methods exposed to gui.html as window.pywebview.api.*"""
 
-    def __init__(self, engine):
+    def __init__(self, engine, shown):
         self._engine = engine
+        self._shown = shown  # threading.Event: the window is on screen
 
     def state(self):
         return self._engine.snapshot()
+
+    def poll(self):
+        """The panel's live feed; None while the window is hidden or minimized. WebView2 is
+        not told when pywebview hides the window, so the page would keep redrawing every LED:
+        with nothing painted, the CSS transitions it starts never finish and the renderer
+        grew by gigabytes an hour in the tray."""
+        return self._engine.snapshot() if self._shown.is_set() else None
 
     def log(self, message):
         rgbman.log(f"panel: {str(message)[:4000]}")
@@ -626,14 +654,38 @@ def main():
         return
 
     engine = Engine(rgbman.load_json(rgbman.CONFIG_FILE, {}))
+    shown = threading.Event()
+    if not a.hidden:
+        shown.set()
     window = webview.create_window("rgbman", html=UI_FILE.read_text(encoding="utf-8"),
-                                   js_api=Api(engine), width=1180, height=780,
+                                   js_api=Api(engine, shown), width=1180, height=780,
                                    min_size=(760, 560), hidden=a.hidden)
     quitting = threading.Event()
+
+    def set_shown(on):
+        if on == shown.is_set():
+            return
+        if not on:
+            shown.clear()
+            return
+        shown.set()
+
+        def wake():  # the hidden panel polls slowly: catch up now, off any UI callback
+            try:
+                window.evaluate_js("window.wakePanel && wakePanel()")
+            except Exception:
+                pass
+
+        threading.Thread(target=wake, daemon=True).start()
+
+    window.events.minimized += lambda: set_shown(False)
+    window.events.restored += lambda: set_shown(True)
+    window.events.maximized += lambda: set_shown(True)
 
     def show():
         window.show()
         window.restore()
+        set_shown(True)
 
     holder["show"] = show
 
@@ -655,6 +707,7 @@ def main():
             return True
         if engine.app["close_to_tray"]:
             window.hide()
+            set_shown(False)
         else:  # destroy() from inside the closing handler would deadlock
             threading.Thread(target=quit_app, daemon=True).start()
         return False
